@@ -35,6 +35,7 @@ Tools and their use cases
 Download images from the server. Requires the `json`-file from the server with
 the required dataset. If a token is given: Download the original size images.
 Attention: Images are converted to RGB so they might be different to the ones
-uploaded before!
+uploaded before! The token requires the parameter `--server` with the host name of
+the server. It is not sent to any other host and only via HTTPS.
 Per default, only images with at least 0.8% votings for one class are
 available. This value can be adapted via the command line parameter `s`.
