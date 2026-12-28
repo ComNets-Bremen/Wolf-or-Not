@@ -41,7 +41,7 @@
             <div class="mt-4 text-center">
                 <p class="text-muted small">
                     <i class="bi bi-info-circle me-1"></i> 
-                    Supported formats: .jpg, .png. Maximum file size per image: 5MB.
+                    Supported formats: .jpg, .png. Maximum size per image: {{ max_image_mb|floatformat }} MB, {{ max_image_megapixels|floatformat }} megapixels.
                 </p>
             </div>
         </div>
@@ -92,11 +92,4 @@
         color: #6c757d;
     }
 </style>
-
-<script>
-    document.getElementById('uploadForm').onsubmit = function() {
-        document.getElementById('uploadStatus').style.display = 'block';
-        this.querySelector('button[type="submit"]').disabled = true;
-    };
-</script>
 {% endblock %}

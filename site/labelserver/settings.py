@@ -13,6 +13,7 @@ https://docs.djangoproject.com/en/3.2/ref/settings/
 import os
 from pathlib import Path
 from decouple import config, Csv
+from django.utils.csp import CSP
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -28,19 +29,34 @@ DEBUG = config('DEBUG', default=False, cast=bool)
 
 ALLOWED_HOSTS = config('ALLOWED_HOSTS', cast=Csv())
 
-CSRF_TRUSTED_ORIGINS = [
-    f"https://{config('ALLOWED_HOSTS', cast=Csv())[0]}",
-]
+CSRF_TRUSTED_ORIGINS = [f"https://{host}" for host in ALLOWED_HOSTS if host != "*"]
 
 SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
 
-# For debugging
-ALLOWED_CIDR_NETS = [
-    '10.0.0.0/8',
-    '172.16.0.0/12',
-    '192.168.0.0/16',
-    '127.0.0.0/8',
-]
+# Number of reverse proxies in front of this service. Each of them adds or replaces an
+# entry in X-Forwarded-For. Use 0 if the service is reached directly.
+TRUSTED_PROXY_COUNT = config('TRUSTED_PROXY_COUNT', default=1, cast=int)
+
+# Accept addresses of these networks as host name, for example "192.168.0.0/16". Only
+# for debugging, as links in mails use the host name of the request.
+ALLOWED_CIDR_NETS = config('ALLOWED_CIDR_NETS', default='', cast=Csv())
+
+# Cookies are only sent via HTTPS. Set it to False for a local test without DEBUG.
+SECURE_COOKIES = config('SECURE_COOKIES', default=not DEBUG, cast=bool)
+SESSION_COOKIE_SECURE = SECURE_COOKIES
+CSRF_COOKIE_SECURE = SECURE_COOKIES
+SECURE_HSTS_SECONDS = config('SECURE_HSTS_SECONDS', default=0 if DEBUG else 3600, cast=int)
+
+# There are inline styles in the templates, but no inline scripts
+SECURE_CSP = {
+    "default-src": [CSP.SELF],
+    "style-src": [CSP.SELF, CSP.UNSAFE_INLINE],
+    "img-src": [CSP.SELF, "data:"],
+    "object-src": [CSP.NONE],
+    "base-uri": [CSP.SELF],
+    "form-action": [CSP.SELF],
+    "frame-ancestors": [CSP.NONE],
+}
 
 
 # Application definition
@@ -59,9 +75,11 @@ INSTALLED_APPS = [
 MIDDLEWARE = [
     'allow_cidr.middleware.AllowCIDRMiddleware',
     'django.middleware.security.SecurityMiddleware',
+    'django.middleware.csp.ContentSecurityPolicyMiddleware',
     'whitenoise.middleware.WhiteNoiseMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
+    'simplelabel.middleware.UploadGuardMiddleware',     # Before the CSRF check
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
@@ -100,6 +118,14 @@ DATABASES = {
 }
 
 LOGIN_REDIRECT_URL = "/"
+
+AUTHENTICATION_BACKENDS = [
+    'simplelabel.throttle.ThrottledModelBackend',
+]
+
+# No login is possible after this number of failures from the same address
+LOGIN_LIMIT_COUNT = config('LOGIN_LIMIT_COUNT', default=20, cast=int)
+LOGIN_LIMIT_SECONDS = config('LOGIN_LIMIT_SECONDS', default=900, cast=int)
 
 
 # Password validation
@@ -140,6 +166,12 @@ FILE_UPLOAD_HANDLERS = [
 
 DATA_UPLOAD_MAX_NUMBER_FIELDS = 10240 # higher than the count of fields
 
+# Limits for a single image and for all images of one request. The upload page sends
+# up to 25 images at once.
+MAX_IMAGE_BYTES = config('MAX_IMAGE_MB', default=10, cast=int) * 2**20
+MAX_IMAGE_PIXELS = config('MAX_IMAGE_MEGAPIXELS', default=50, cast=int) * 10**6
+MAX_REQUEST_BYTES = 26 * MAX_IMAGE_BYTES
+
 # Static files (CSS, JavaScript, Images)
 # https://docs.djangoproject.com/en/3.2/howto/static-files/
 
@@ -164,6 +196,17 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 POLL_USE_BETAVARIATE = True # Use the betavariate. Otherwise use uniform
 BETAVARIATE_ALPHA    = 0.6  # Alpha for the betavariate
 BETAVARIATE_BETA     = 1    # Beta for the betavariate
+
+# Votes. Every browser session can vote once for an image. The limit per address has to
+# be high, as many users can share one address (universities, workshops).
+POLL_LIMIT_COUNT = config('POLL_LIMIT_COUNT', default=1000, cast=int)
+POLL_LIMIT_SECONDS = config('POLL_LIMIT_SECONDS', default=600, cast=int)
+POLL_TICKET_SECONDS = 24 * 60 * 60  # A shown image can be answered within this time
+
+# Addresses are removed from the votes after this time. A keyed hash remains, so the
+# votes of one address can still be found. Never change or lose the key file.
+IP_RETENTION_DAYS = config('IP_RETENTION_DAYS', default=30, cast=int)
+SOURCE_KEY_FILE = os.path.join(BASE_DIR, 'data', 'source.key')
 
 if DEBUG:
     print("Running in debug mode")

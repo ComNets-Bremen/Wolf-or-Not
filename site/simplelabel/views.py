@@ -2,19 +2,23 @@ from django.shortcuts import render, get_object_or_404, get_list_or_404
 from django.http import HttpResponse, HttpResponseRedirect, JsonResponse, FileResponse, Http404
 from django.urls import reverse
 
-from django.views.generic.edit import FormView, CreateView
+from django.views.generic.edit import FormView
 from django.views.generic import DetailView
-from django.contrib.auth.decorators import login_required
-from django.contrib.auth.mixins import LoginRequiredMixin
+from django.contrib.auth.mixins import LoginRequiredMixin, PermissionRequiredMixin
+from django.core import signing
 
+from django.db import IntegrityError, transaction
 from django.db.models import Count, F
+from django.utils import timezone
 
 from django.conf import settings
 
 from collections import Counter
 
+import logging
 import random
-from uuid import UUID
+import re
+import secrets
 
 from PIL import Image as PI
 from PIL import ImageOps as PIO
@@ -23,11 +27,16 @@ from io import BytesIO
 
 from .forms import FileFieldForm, PollForm, DownloadForm
 
+from .cleanup import cleanup_if_due
+from .imagecheck import ImageTooLarge, open_image
 from .models import Image, Dataset, Class, Property, Poll, ApiKey
+from .sources import client_ip, source_hash
 
 import numpy as np
 
 import datetime
+
+logger = logging.getLogger(__name__)
 
 MAX_STANDARD_IMG_SIZE = 400
 
@@ -104,34 +113,31 @@ def get_statistics(request):
 Show the requested image and make sure it is something which can be shown in the Webbrowser
 """
 def get_image(request, uuid, max_size=MAX_STANDARD_IMG_SIZE, only_downscale=False, force_squared=True):
-    image = get_object_or_404(Image, image_uuid=uuid).image
+    entry = get_object_or_404(Image.objects.select_related("image_dataset"), image_uuid=uuid)
 
     authenticated = request.user.is_authenticated
 
     if not authenticated and "HTTP_AUTHORIZATION" in request.META:
         auth_header = request.META["HTTP_AUTHORIZATION"].split()
-        if len(auth_header) == 2 and auth_header[0] == "Token":
-            key = auth_header[1]
-            print("Checking key:", key)
-            try:
-                key = UUID(key, version=4)
-            except ValueError:
-                print("Not a valid token")
-                key = None
-                return HttpResponse("Invalid token", status="402")
+        if len(auth_header) != 2 or auth_header[0] != "Token" or not ApiKey.find(auth_header[1]):
+            return HttpResponse("Invalid token", status=401, headers={"WWW-Authenticate": "Token"})
+        authenticated = True
 
-            if key and ApiKey.objects.filter(api_key=key).count():
-                print("Valid token")
-                authenticated = True
-        else:
-            print("Not a valid header:", auth_header)
-            return HttpResponse("Invalid Auth header", status=402)
+    # Deactivating a dataset also hides its images
+    if not authenticated and not entry.image_dataset.dataset_active:
+        raise Http404()
 
     if not authenticated and (max_size is None or max_size > MAX_STANDARD_IMG_SIZE):
         max_size=MAX_STANDARD_IMG_SIZE
 
-    im = PI.open(image)
-    si = im.convert("RGB")
+    try:
+        with open_image(entry.image) as im:
+            si = im.convert("RGB")
+    except (ImageTooLarge, PI.DecompressionBombError, OSError, SyntaxError, ValueError) as e:
+        # Files from before the check during the upload
+        logger.warning("Cannot show image %s: %r", uuid, e)
+        raise Http404()
+
     if max_size:
         if only_downscale:
             si.thumbnail((max_size, max_size))
@@ -143,7 +149,6 @@ def get_image(request, uuid, max_size=MAX_STANDARD_IMG_SIZE, only_downscale=Fals
 
     out = BytesIO()
     si.save(out, format="JPEG")
-    im.close()
     out.seek(0)
 
     return FileResponse(out, content_type="image/jpeg")
@@ -160,69 +165,70 @@ class ImageDetailView(LoginRequiredMixin, DetailView):
 """
 View to upload additional images
 """
-class UploadImagesView(LoginRequiredMixin, CreateView):
+class UploadImagesView(LoginRequiredMixin, PermissionRequiredMixin, FormView):
     form_class = FileFieldForm
     template_name = "simplelabel/upload.html"
+    permission_required = "simplelabel.upload_images"
+    extra_context = {
+        "max_image_mb": settings.MAX_IMAGE_BYTES / 2**20,
+        "max_image_megapixels": settings.MAX_IMAGE_PIXELS / 10**6,
+    }
 
     def get_success_url(self):
         return reverse('upload_images')
 
     def form_valid(self, form):
-        image_dataset = form.cleaned_data["image_dataset"]
-        for i in form.files.getlist("image"):
-            Image.objects.create(image=i, image_dataset=image_dataset).save()
-
-        #return super().form_valid(form)
-        return HttpResponseRedirect(self.get_success_url())
+        for file in form.cleaned_data["image"]:
+            Image.store(file, form.cleaned_data["image_dataset"])
+        return super().form_valid(form)
 
 
 """
 The poll view: Get a random image, show it and store the poll results to the
 database.
+
+Each shown image comes with a signed ticket, which belongs to the browser session. A vote
+is only accepted together with it, and only once.
 """
 class PollImageView(FormView):
     form_class = PollForm
+    ticket_signer = signing.TimestampSigner(salt="simplelabel.poll")
+
+    def get_session_id(self):
+        if "poll_session" not in self.request.session:
+            self.request.session["poll_session"] = secrets.token_hex(16)
+        return self.request.session["poll_session"]
 
     def get_template_names(self):
         if self.have_images:
             return ["simplelabel/poll.html"]
         return["simplelabel/no_images.html"]
 
+    def get_random_image(self):
+        images = Image.objects.filter(image_dataset__dataset_active=True)
+        images = images.exclude(pk__in=Poll.objects.filter(
+            poll_session=self.get_session_id()).values("poll_image"))
+        images = images.annotate(num_polls=Count("poll"))
+        images = images.filter(num_polls__lt=F("image_dataset__dataset_max_polls"))
+        pks = images.order_by("num_polls").values_list("pk", flat=True)
+        if len(pks) == 0:
+            return None
+        if settings.POLL_USE_BETAVARIATE:
+            pk = pks[round(random.betavariate(settings.BETAVARIATE_ALPHA, settings.BETAVARIATE_BETA) * (len(pks)-1))]
+        else:
+            pk = random.choice(pks)
+        return Image.objects.get(pk=pk)
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
 
-        random_pk = None
+        random_img = self.get_random_image()
+        self.have_images = random_img is not None
+        if random_img:
+            context["ticket"] = self.ticket_signer.sign_object(
+                [str(random_img.pk), self.get_session_id()])
 
-        if settings.POLL_USE_BETAVARIATE:
-            pks = Image.objects.filter(image_dataset__dataset_active=True).annotate(num_polls=Count("poll"))
-            pks = pks.filter(num_polls__lt=F("image_dataset__dataset_max_polls")).order_by("num_polls")
-            pks = pks.values_list('pk', flat=True)
-            if len(pks) == 0:
-                #raise Http404("No polls available yet. Please return later")
-                random_pk = None
-            else:
-                random_pk = pks[round(random.betavariate(settings.BETAVARIATE_ALPHA, settings.BETAVARIATE_BETA) * (len(pks)-1))]
-                #random_pk = pks[round(random.triangular(0, len(pks)-1, 0))]
-        else:
-            pks = Image.objects.filter(image_dataset__dataset_active=True)
-            pks = pks.filter(num_polls__lt=F("image_dataset__dataset_max_polls")).order_by("num_polls")
-            pks = pks.values_list('pk', flat=True)
-            if len(pks) == 0:
-                #raise Http404("No polls available yet. Please return later")
-                random_pk = None
-            else:
-                random_pk = random.choice(pks)
-
-        if random_pk:
-            random_img = Image.objects.get(pk=random_pk)
-        else:
-            random_img = None
-
-        self.have_images = random_pk is not None
-
-        classes = Class.objects.filter(class_is_visible=True)
-        context["classes"] = classes
+        context["classes"] = Class.objects.filter(class_is_visible=True)
         context["image"] = random_img
         context["percent_done"] = Dataset.get_average_percentage_done()
         return context
@@ -231,30 +237,47 @@ class PollImageView(FormView):
         return reverse('poll')
 
     def form_valid(self, form):
-        button = list(filter(lambda c : c.startswith("submit_"), self.request.POST.keys()))
-        if len(button) != 1:
-            return HttpResponse("Invalid Button", status=500)
-        class_id = int(button[0].split("_")[-1])
-        cls = get_object_or_404(Class, class_id=class_id)
+        button = [c for c in self.request.POST if c.startswith("submit_")]
+        if len(button) != 1 or not re.fullmatch(r"submit_[0-9]{1,5}", button[0]):
+            return HttpResponse("Invalid Button", status=400)
+        cls = Class.objects.filter(class_id=int(button[0].split("_")[1]), class_is_visible=True).first()
+        if cls is None:
+            return HttpResponse("Invalid class", status=400)
 
+        try:
+            image_uuid, session_id = self.ticket_signer.unsign_object(
+                self.request.POST.get("ticket", ""), max_age=settings.POLL_TICKET_SECONDS)
+        except signing.BadSignature:
+            image_uuid = session_id = None
+        image = Image.objects.filter(pk=image_uuid, image_dataset__dataset_active=True).first() \
+            if session_id and session_id == self.request.session.get("poll_session") else None
+        if image is None:
+            form.add_error(None, "Your vote was not counted, as the page was too old. "
+                                 "Please continue with this image.")
+            return self.form_invalid(form)
 
-        image_uuid = UUID(self.request.POST["image_uuid"])
-        image = Image.objects.get(image_uuid=image_uuid)
-        #print(image)
+        if image.get_number_polls() >= image.image_dataset.dataset_max_polls:
+            # Others were faster
+            return super().form_valid(form)
 
-        x_forwarded_for = self.request.META.get('HTTP_X_FORWARDED_FOR')
-        if x_forwarded_for:
-            ip = x_forwarded_for.split(',')[0]
-        else:
-            ip = self.request.META.get('REMOTE_ADDR')
-        #print("IP", ip, "class", cls)
+        ip = client_ip(self.request)
+        source = source_hash(ip)
+        since = timezone.now() - datetime.timedelta(seconds=settings.POLL_LIMIT_SECONDS)
+        if Poll.objects.filter(poll_source=source, poll_date__gt=since).count() >= settings.POLL_LIMIT_COUNT:
+            return HttpResponse("Too many votes from your network. Please try again in a few minutes.",
+                                status=429, headers={"Retry-After": str(settings.POLL_LIMIT_SECONDS)})
 
-        props = form.cleaned_data["properties"]
-
-        p = Poll.objects.create(poll_ip=ip, poll_image=image)
-        p.poll_class.set((cls,))
-        p.poll_property.set(props)
-        p.save()
+        try:
+            with transaction.atomic():
+                p = Poll.objects.create(poll_ip=ip, poll_source=source, poll_session=session_id,
+                                        poll_image=image)
+                p.poll_class.set((cls,))
+                p.poll_property.set(form.cleaned_data["properties"])
+        except IntegrityError:
+            # This session has already voted for this image, for example by using the back
+            # button. The first vote counts.
+            pass
+        cleanup_if_due()
         return super().form_valid(form)
 
 """
@@ -262,7 +285,8 @@ Download the wolf images
 
 TODO: A lot of optimization...
 """
-class DownloadView(LoginRequiredMixin, FormView):
+class DownloadView(LoginRequiredMixin, PermissionRequiredMixin, FormView):
+    permission_required = "simplelabel.export_results"
     form_class = DownloadForm
     template_name = "simplelabel/download.html"
 
@@ -274,7 +298,6 @@ class DownloadView(LoginRequiredMixin, FormView):
         min_num_polls = form.cleaned_data["num_polls"]
 
         related_images = Image.objects.all().annotate(num_polls=Count("poll", distinct=True)).filter(num_polls__gte=min_num_polls, image_dataset__in=datasets)
-        related_polls = Poll.objects.filter(poll_image__in=related_images)
 
         classes = { cls[0]: (cls[1], cls[2]) for cls in Class.objects.all().values_list('id', 'class_name', 'class_id')}
         properties = { prop[0]: prop[1] for prop in Property.objects.all().values_list('id', 'property_name')}
@@ -299,7 +322,10 @@ class DownloadView(LoginRequiredMixin, FormView):
             num_class_ids = []
             for poll in Poll.objects.filter(poll_image=image).prefetch_related('poll_class', 'poll_property'):
                 d = {}
-                cls = poll.poll_class.all()[0]
+                cls = poll.poll_class.first()
+                if cls is None:
+                    # The class of this vote was deleted
+                    continue
                 d["class"] = cls.class_name
                 d["class_id"] = cls.class_id
                 num_class_ids.append(cls.class_id)

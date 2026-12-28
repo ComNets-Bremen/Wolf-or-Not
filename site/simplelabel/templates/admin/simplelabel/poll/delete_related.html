@@ -1,0 +1,13 @@
+{% extends "admin/base_site.html" %}
+
+{% block content %}
+<p>This deletes {{ count }} votes on {{ images }} images from {{ groups }} {{ kind }}. It cannot be undone.</p>
+<form method="post">
+    {% csrf_token %}
+    {% for pk in selected %}<input type="hidden" name="_selected_action" value="{{ pk|stringformat:"d" }}">{% endfor %}
+    <input type="hidden" name="action" value="{{ action }}">
+    <input type="hidden" name="confirm" value="yes">
+    <input type="submit" value="Yes, delete {{ count }} votes">
+    <a href="{% url "admin:simplelabel_poll_changelist" %}" class="button cancel-link">No, take me back</a>
+</form>
+{% endblock %}

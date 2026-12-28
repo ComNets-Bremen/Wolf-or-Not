@@ -48,7 +48,7 @@ The installation is quite easy:
 3) Create a superuser:
 `python3 manage.py createsuperuser`
 
-4) Start testserver:
+4) Start testserver (set `DEBUG=True`, as the login requires HTTPS otherwise):
 `python3 manage.py runserver`
 
 5) System should now be up and running on your [localhost on port 8000](http://127.0.0.1:8000)
@@ -86,8 +86,23 @@ Security
 Before using this code on a public server, you should make yourself familiar
 with some potential security considerations:
 
-- The code is not checked for security. Maybe you should walk through it
-  and check if running it on your server is safe.
+- Run it behind a reverse proxy with HTTPS and do not make port 8000 available to
+  others. `TRUSTED_PROXY_COUNT` has to be the number of your proxies, as the limits
+  for votes and logins depend on the address of the user.
+- Limit the size of requests in the reverse proxy, too. For Caddy:
+  `request_body { max_size 270MB }`
+- Images can have up to 10 MB and 50 megapixels. Change it with `MAX_IMAGE_MB` and
+  `MAX_IMAGE_MEGAPIXELS` in `.env` and restart the service. A request can have 26 times
+  the size of an image, so adapt the limit of the reverse proxy, too.
+- Users need the permissions *Can upload images on the website* and *Can download
+  the results on the website*. Set them in the admin interface.
+- Every browser session can vote once for each image. This does not stop somebody who
+  deletes the cookies. To remove such votes, open *Polls* in the admin interface, search
+  for the IP address or select a vote, and use one of the actions *Delete ALL votes of
+  the same ...*.
+- The IP address of a vote is removed after 30 days (`IP_RETENTION_DAYS`). A keyed hash
+  remains, so that the votes of one address can still be found. The key is stored in
+  `data/source.key`. Include it in your backup and never change it.
 - Maybe running the system on an isolated server is a good idea?
 - Anyhow, we will not take any responsibility for the code and the project.
 
@@ -100,7 +115,8 @@ authenticated users (in the browser) or via a call with an authentication token:
 
 `curl https://<server-address>/simplelabel/original-img/<image_UUID>/ -H 'Authorization: Token aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'`
 
-The token has to be configured using the API model.
+The token has to be created using the API model. It is only shown once after saving, as
+the server only stores its hash.
 
 Running on a real webserver
 ===========================

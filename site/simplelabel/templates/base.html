@@ -71,8 +71,12 @@
                             {% if user.is_authenticated %}
                                 <li><hr class="dropdown-divider"></li>
                                 <li><a class="dropdown-item" href="{% url "admin:index" %}" target="_blank">Admin overview</a></li>
+                                {% if perms.simplelabel.upload_images %}
                                 <li><a class="dropdown-item" href="{% url "upload_images" %}">Upload images</a></li>
+                                {% endif %}
+                                {% if perms.simplelabel.export_results %}
                                 <li><a class="dropdown-item" href="{% url "download_results" %}">Download results</a></li>
+                                {% endif %}
                                 <li><hr class="dropdown-divider"></li>
                                 <li>
                                     <form method="post" action="{% url "admin:logout" %}" class="m-0 p-0">

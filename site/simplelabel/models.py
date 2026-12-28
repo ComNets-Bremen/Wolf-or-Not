@@ -1,4 +1,5 @@
 from django.db import models
+from django.utils import timezone
 from django.utils.text import slugify
 from django.dispatch import receiver
 from django.urls import reverse
@@ -6,8 +7,11 @@ from django.db.models import Subquery
 
 from django.utils.html import mark_safe
 
+import hashlib
 import os
+import secrets
 import uuid
+from datetime import timedelta
 
 class Class(models.Model):
     class_name          = models.CharField(max_length=100)
@@ -50,6 +54,12 @@ class Dataset(models.Model):
     dataset_name        = models.CharField(max_length=100, unique=True)
     dataset_active      = models.BooleanField(default=True)
     dataset_max_polls   = models.PositiveSmallIntegerField(default=100)
+
+    class Meta:
+        permissions = (
+            ("upload_images", "Can upload images on the website"),
+            ("export_results", "Can download the results on the website"),
+        )
 
     def get_number_images(self):
         return Image.objects.filter(image_dataset=self).count()
@@ -115,6 +125,16 @@ class Image(models.Model):
              url = self.get_image_url()
          ))
 
+    @classmethod
+    def store(cls, file, dataset):
+        """
+        Store a file which was checked by check_image. Its extension fits to the
+        content, as the one of the original name can be anything.
+        """
+        name = os.path.basename(file.name)
+        file.name = os.path.splitext(name)[0] + file.checked_extension
+        return cls.objects.create(image=file, image_original_name=name, image_dataset=dataset)
+
     class Meta:
         ordering = ("image",)
 
@@ -124,6 +144,20 @@ class Poll(models.Model):
     poll_image= models.ForeignKey("Image", on_delete=models.CASCADE)
     poll_class= models.ManyToManyField("Class", blank=True)
     poll_property=models.ManyToManyField("Property", blank=True)
+    # Keyed hash of the address, remains when poll_ip is removed
+    poll_source = models.CharField(max_length=32, blank=True, default="", editable=False)
+    # Random id of the browser session, empty for votes from before version 0.2.0
+    poll_session= models.CharField(max_length=32, null=True, editable=False)
+
+    class Meta:
+        constraints = (
+            models.UniqueConstraint(fields=("poll_image", "poll_session"),
+                                    name="one_poll_per_image_and_session"),
+        )
+        indexes = (
+            models.Index(fields=("poll_source", "poll_date"), name="poll_source_date"),
+            models.Index(fields=("poll_session",), name="poll_session"),
+        )
 
     def __str__(self):
         return f"Poll on image {self.poll_image} -> {self.poll_class.first()}"
@@ -131,12 +165,62 @@ class Poll(models.Model):
 # API Keys for direct data access
 
 class ApiKey(models.Model):
-    api_key_name  = models.CharField(max_length=100, unique=True)
-    api_key       = models.UUIDField(primary_key=True, default=uuid.uuid4)
-    api_key_level = models.IntegerField(default=0)
+    """
+    Only the hash is stored. The keys are random and long, so there is no need for a
+    slow password hash.
+    """
+    PREFIX = "won_"
+
+    api_key_name        = models.CharField(max_length=100, unique=True)
+    api_key_hash        = models.CharField(max_length=64, unique=True, editable=False)
+    api_key_hint        = models.CharField(max_length=12, editable=False)
+    api_key_active      = models.BooleanField(default=True)
+    api_key_expires     = models.DateTimeField(null=True, blank=True)
+    api_key_created     = models.DateTimeField(auto_now_add=True)
+    api_key_last_used   = models.DateTimeField(null=True, editable=False)
+
+    @staticmethod
+    def hash_key(key):
+        try:
+            # Keys from before version 0.2.0
+            key = str(uuid.UUID(key))
+        except ValueError:
+            pass
+        return hashlib.sha256(key.encode()).hexdigest()
+
+    def set_new_key(self):
+        """
+        Returns the key, which cannot be read later
+        """
+        key = self.PREFIX + secrets.token_urlsafe(32)
+        self.api_key_hash = self.hash_key(key)
+        self.api_key_hint = key[:8]
+        return key
+
+    @classmethod
+    def find(cls, key):
+        """
+        Returns the ApiKey object for a valid key or None
+        """
+        now = timezone.now()
+        found = cls.objects.filter(api_key_hash=cls.hash_key(key), api_key_active=True).first()
+        if found is None or found.api_key_expires and found.api_key_expires <= now:
+            return None
+        # Do not write to the database for every single image
+        if found.api_key_last_used is None or now - found.api_key_last_used > timedelta(minutes=5):
+            cls.objects.filter(pk=found.pk).update(api_key_last_used=now)
+        return found
 
     def __str__(self):
         return str(self.api_key_name)
+
+
+class FailedLogin(models.Model):
+    source  = models.CharField(max_length=32)
+    date    = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = (models.Index(fields=("source", "date"), name="failed_login_source_date"),)
 
 
 # Receiver functions

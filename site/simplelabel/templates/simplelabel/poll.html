@@ -29,18 +29,16 @@
                 <div class="row justify-content-center mb-4">
                     <div class="col-12">
                         <div class="d-flex flex-wrap justify-content-center gap-3 custom-checkbox-group">
-                            {% for field in form %}
-                                {% for prop in field %}
-                                    <div class="form-check form-check-inline m-0">
-                                        {{ prop }}
-                                    </div>
-                                {% endfor %}
+                            {% for prop in form.properties %}
+                                <div class="form-check form-check-inline m-0">
+                                    {{ prop }}
+                                </div>
                             {% endfor %}
                         </div>
                     </div>
                 </div>
 
-                <input type="hidden" name="image_uuid" value="{{ image.image_uuid }}">
+                <input type="hidden" name="ticket" value="{{ ticket }}">
 
                 <div class="row justify-content-center mb-4">
                     <div class="col-12 d-flex flex-wrap justify-content-center gap-2">

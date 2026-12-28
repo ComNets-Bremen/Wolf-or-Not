@@ -1,26 +1,35 @@
 from django import forms
 from django.templatetags.static import static
-from django.db.models import Count
+from django.db.models import Count, Max
 
 
+from .imagecheck import check_image
 from .models import Image, Property, Dataset
 
-#class FileFieldForm(forms.Form):
-#    project_name = forms.CharField()
-#    file_field = forms.ImageField(widget=forms.ClearableFileInput(attrs={'multiple': True}))
+class MultipleImageInput(forms.ClearableFileInput):
+    allow_multiple_selected = True
 
 
-class FileFieldForm(forms.ModelForm):
-    class Meta:
-        model = Image
-        fields = ("image_dataset","image")
+class MultipleImageField(forms.FileField):
+    """
+    Django checks only the last file of a field, so check every single one here
+    """
+    widget = MultipleImageInput(attrs={"accept": "image/jpeg,image/png"})
+
+    def clean(self, data, initial=None):
+        files = data if isinstance(data, (list, tuple)) else [data]
+        result = [super(MultipleImageField, self).clean(f, initial) for f in files or [None]]
+        for file in result:
+            file.checked_extension = check_image(file)
+        return result
+
+
+class FileFieldForm(forms.Form):
+    image_dataset = forms.ModelChoiceField(queryset=Dataset.objects.all())
+    image = MultipleImageField(max_length=100)
 
     class Media:
         js = (static('js/upload_form.js'),)
-
-    def __init__(self, *args, **kwargs):
-        super(FileFieldForm, self).__init__(*args, **kwargs)
-        self.fields["image"].widget.attrs["multiple"] = True
 
 class PollForm(forms.Form):
     def __init__(self, *args, **kwargs):
@@ -40,8 +49,8 @@ class DownloadForm(forms.Form):
         dataset_ids = Image.objects.all().values("image_dataset").distinct()
         choices = Dataset.objects.filter(id__in=dataset_ids).values_list("id", "dataset_name")
 
-        p = Image.objects.all().annotate(num_polls=Count("poll", distinct=True)).order_by("-num_polls").values_list("num_polls").distinct()
-        num_polls = [(i, "At least "+str(i) + " polls") for i in range(max(p)[0]+1)]
+        max_polls = Image.objects.annotate(num_polls=Count("poll", distinct=True)).aggregate(Max("num_polls"))["num_polls__max"] or 0
+        num_polls = [(i, "At least "+str(i) + " polls") for i in range(max_polls+1)]
 
 
         self.fields["datasets"] = forms.MultipleChoiceField(
@@ -51,7 +60,8 @@ class DownloadForm(forms.Form):
                 choices=choices,
                 )
 
-        self.fields["num_polls"] = forms.CharField(
+        self.fields["num_polls"] = forms.IntegerField(
+                min_value=0,
                 label="Min number of polls",
                 required = True,
                 widget=forms.Select(choices=num_polls),
