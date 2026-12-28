@@ -17,7 +17,7 @@ from django.utils import timezone
 from PIL import Image as PI
 
 from . import sources
-from .models import ApiKey, Class, Dataset, FailedLogin, Image, Poll, Property
+from .models import ApiKey, ApiKeyAccess, Class, Dataset, FailedLogin, Image, Poll, Property
 
 
 def image_bytes(size=(60, 40), kind="JPEG"):
@@ -61,6 +61,18 @@ class BaseTest(TestCase):
 
     def add_image(self, dataset=None, name="wolf.jpg"):
         return Image.objects.create(image=upload_file(name), image_dataset=dataset or self.active)
+
+    def add_key(self, name="new", rights=None, **fields):
+        """
+        rights: {dataset: "read write delete"}
+        """
+        key = ApiKey(api_key_name=name, **fields)
+        secret = key.set_new_key()
+        key.save()
+        for dataset, names in (rights or {}).items():
+            ApiKeyAccess.objects.create(api_key=key, dataset=dataset,
+                                        **{f"can_{r}": True for r in names.split()})
+        return key, secret
 
     def allow(self, *codenames):
         self.user.user_permissions.add(*Permission.objects.filter(codename__in=codenames))
@@ -163,9 +175,7 @@ class ImageTest(BaseTest):
 
     def test_key(self):
         image = self.add_image(self.inactive)
-        key = ApiKey(api_key_name="new")
-        secret = key.set_new_key()
-        key.save()
+        key, secret = self.add_key(api_key_legacy=True)
         header = {"HTTP_AUTHORIZATION": f"Token {secret}"}
         self.assertEqual(self.original_size(image, **header), (60, 40))
         key.refresh_from_db()
@@ -317,12 +327,16 @@ class AdminTest(BaseTest):
 
     def test_new_key(self):
         response = self.client.post("/admin/simplelabel/apikey/add/", {
-            "api_key_name": "test", "api_key_active": "on"}, follow=True)
+            "api_key_name": "test", "api_key_active": "on",
+            "apikeyaccess_set-TOTAL_FORMS": 1, "apikeyaccess_set-INITIAL_FORMS": 0,
+            "apikeyaccess_set-0-dataset": self.active.pk, "apikeyaccess_set-0-can_write": "on"}, follow=True)
         key = re.search(r"won_[\w-]{43}", response.content.decode())[0]
         found = ApiKey.find(key)
         self.assertEqual(found.api_key_name, "test")
+        self.assertEqual((found.rights(self.active), found.rights(self.inactive)), ({"write"}, set()))
         self.client.post(f"/admin/simplelabel/apikey/{found.pk}/change/", {
-            "api_key_name": "renamed", "api_key_active": "on"})
+            "api_key_name": "renamed", "api_key_active": "on",
+            "apikeyaccess_set-TOTAL_FORMS": 0, "apikeyaccess_set-INITIAL_FORMS": 0})
         self.assertEqual(ApiKey.find(key).api_key_name, "renamed")
 
     def test_delete_related_votes(self):
@@ -374,3 +388,126 @@ class LoginTest(BaseTest):
 
     def test_private_host(self):
         self.assertEqual(self.client.get("/simplelabel/", HTTP_HOST="10.1.2.3").status_code, 400)
+
+
+class ApiTest(BaseTest):
+    def call(self, secret, path, method="get", **data):
+        return getattr(self.client, method)("/api/v1/" + path, data,
+                                            HTTP_AUTHORIZATION=f"Token {secret}")
+
+    def upload(self, secret, external_id="a", file=None, dataset=None):
+        return self.call(secret, f"datasets/{(dataset or self.active).pk}/images", "post",
+                         external_id=external_id, image=file or upload_file())
+
+    def test_authentication(self):
+        for header in ({}, {"HTTP_AUTHORIZATION": "Token x"}, {"HTTP_AUTHORIZATION": "x"}):
+            response = self.client.get("/api/v1/datasets", **header)
+            self.assertEqual((response.status_code, "error" in response.json()), (401, True))
+        # A login does not help, as there is no CSRF protection
+        self.client.force_login(User.objects.create_superuser("admin"))
+        self.assertEqual(self.client.get("/api/v1/images").status_code, 401)
+        self.assertEqual(self.call(self.add_key(api_key_legacy=True)[1], "datasets").status_code, 403)
+
+    def test_body_is_read_after_the_checks(self):
+        _, reader = self.add_key(rights={self.active: "read"})
+        with mock.patch("django.http.request.HttpRequest._load_post_and_files") as load:
+            self.assertEqual([self.upload("x").status_code, self.upload(reader).status_code], [401, 403])
+            _, writer = self.add_key("writer", {self.active: "write"})
+            with override_settings(MAX_IMAGE_BYTES=-2**16):
+                self.assertEqual(self.upload(writer).status_code, 413)
+        load.assert_not_called()
+
+    def test_datasets(self):
+        _, one = self.add_key("one", {self.inactive: "read write"})
+        _, every = self.add_key("all", {self.active: "delete"}, api_key_read_all=True)
+        def rights(secret):
+            return {d["name"]: d["rights"] for d in self.call(secret, "datasets").json()["datasets"]}
+        self.assertEqual(rights(one), {"inactive": ["read", "write"]})
+        self.assertEqual(rights(every), {"active": ["delete", "read"], "inactive": ["read"]})
+        Dataset.objects.create(dataset_name="later")
+        self.assertIn("later", rights(every))
+
+    def test_upload(self):
+        _, secret = self.add_key(rights={self.active: "write"})
+        response = self.upload(secret, "crop-1", upload_file("evil.html"))
+        self.assertEqual(response.status_code, 201)
+        image = Image.objects.get()
+        self.assertEqual(response.json(), {"image_uuid": str(image.pk), "external_id": "crop-1"})
+        self.assertEqual((image.image_dataset, image.image_original_name), (self.active, "evil.html"))
+
+        again = self.upload(secret, "crop-1")
+        self.assertEqual((again.status_code, again.json()), (200, response.json()))
+        other = self.upload(secret, "crop-1", upload_file(content=image_bytes((10, 10))))
+        self.assertEqual(other.status_code, 409)
+        self.assertEqual(self.upload(secret, "crop-2").status_code, 201)
+        self.assertEqual(self.stored_files(), ["evil.jpg", "wolf.jpg"])
+
+    def test_simultaneous_upload(self):
+        _, secret = self.add_key(rights={self.active: "write"})
+        self.upload(secret)
+        first = Image.objects.get()
+        with mock.patch("simplelabel.api.Image.objects.filter") as found:
+            found.return_value.first.side_effect = [None, first]
+            self.assertEqual(self.upload(secret).status_code, 200)
+        self.assertEqual((Image.objects.count(), self.stored_files()), (1, ["wolf.jpg"]))
+
+    def test_invalid_uploads(self):
+        _, secret = self.add_key(rights={self.active: "write"})
+        for external_id, file in (("", None), ("a" * 101, None), ("a\n", None),
+                                  ("a", upload_file(content=b"x")),
+                                  ("a", [upload_file(), upload_file()])):
+            self.assertEqual(self.upload(secret, external_id, file).status_code, 400)
+        path = f"/api/v1/datasets/{self.active.pk}/images"
+        header = {"HTTP_AUTHORIZATION": f"Token {secret}"}
+        self.assertEqual(self.client.post(path, {}, "application/json", **header).status_code, 415)
+        self.assertEqual(self.client.get(path, **header).status_code, 405)
+        self.assertEqual(self.stored_files(), [])
+
+    def test_rights(self):
+        image, foreign = self.add_image(), self.add_image(self.inactive)
+        def status(secret, img):
+            return [self.upload(secret, str(img.pk), dataset=img.image_dataset).status_code,
+                    self.call(secret, f"images/{img.pk}/original").status_code,
+                    self.call(secret, "images", dataset=img.image_dataset.pk).status_code,
+                    self.call(secret, f"images/{img.pk}", "delete").status_code]
+        _, read = self.add_key("read", {self.active: "read"})
+        self.assertEqual(status(read, image), [403, 200, 200, 403])
+        _, write = self.add_key("write", {self.active: "write"})
+        self.assertEqual(status(write, image), [201, 404, 404, 404])
+        _, every = self.add_key("all", api_key_read_all=True)
+        self.assertEqual(status(every, foreign), [403, 200, 200, 403])
+        _, delete = self.add_key("delete", {self.active: "delete"})
+        self.assertEqual(status(delete, foreign), [404] * 4)
+        self.assertEqual(status(delete, image), [404, 404, 404, 204])
+        self.assertFalse(Image.objects.filter(pk=image.pk).exists())
+        self.assertFalse(Path(image.image.path).exists())
+
+        # The address of the web page follows the same rules
+        for secret, expected in ((every, 200), (read, 404)):
+            response = self.client.get(foreign.get_original_image_url(),
+                                       HTTP_AUTHORIZATION=f"Token {secret}")
+            self.assertEqual(response.status_code, expected)
+
+    def test_images(self):
+        _, secret = self.add_key(rights={self.active: "read"})
+        added = [self.add_image(name=f"{i}.jpg") for i in range(5)]
+        self.add_image(self.inactive)
+        poll = Poll.objects.create(poll_image=added[0])
+        poll.poll_class.add(self.wolf)
+        poll.poll_property.add(Property.objects.create(property_name="Unsure"))
+
+        names, cursor, pages = [], "", 0
+        while cursor is not None:
+            result = self.call(secret, "images", limit=2, cursor=cursor).json()
+            names += [i["image_original_name"] for i in result["images"]]
+            cursor, pages = result["next_cursor"], pages + 1
+        self.assertEqual((sorted(names), pages), ([f"{i}.jpg" for i in range(5)], 3))
+        self.assertEqual(len(result["classes"]), 2)
+
+        entry, = self.call(secret, "images", min_polls=1).json()["images"]
+        self.assertEqual(entry["polls"], [{"class": "Wolf", "class_id": 1, "properties": ["Unsure"]}])
+        for wrong in ({"limit": 0}, {"limit": 501}, {"min_polls": "x"}, {"cursor": "x"}):
+            self.assertEqual(self.call(secret, "images", **wrong).status_code, 400)
+        self.assertEqual(self.call(secret, "images", dataset=self.inactive.pk).status_code, 404)
+        with self.assertNumQueries(7):
+            self.call(secret, "images")

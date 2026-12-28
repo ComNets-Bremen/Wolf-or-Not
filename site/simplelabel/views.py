@@ -28,6 +28,7 @@ from io import BytesIO
 from .forms import FileFieldForm, PollForm, DownloadForm
 
 from .cleanup import cleanup_if_due
+from .export import EXPORT_PREFETCH, export_image, export_labels
 from .imagecheck import ImageTooLarge, open_image
 from .models import Image, Dataset, Class, Property, Poll, ApiKey
 from .sources import client_ip, source_hash
@@ -119,8 +120,11 @@ def get_image(request, uuid, max_size=MAX_STANDARD_IMG_SIZE, only_downscale=Fals
 
     if not authenticated and "HTTP_AUTHORIZATION" in request.META:
         auth_header = request.META["HTTP_AUTHORIZATION"].split()
-        if len(auth_header) != 2 or auth_header[0] != "Token" or not ApiKey.find(auth_header[1]):
+        key = ApiKey.find(auth_header[1]) if len(auth_header) == 2 and auth_header[0] == "Token" else None
+        if key is None:
             return HttpResponse("Invalid token", status=401, headers={"WWW-Authenticate": "Token"})
+        if not key.api_key_legacy and "read" not in key.rights(entry.image_dataset):
+            raise Http404()
         authenticated = True
 
     # Deactivating a dataset also hides its images
@@ -299,43 +303,16 @@ class DownloadView(LoginRequiredMixin, PermissionRequiredMixin, FormView):
 
         related_images = Image.objects.all().annotate(num_polls=Count("poll", distinct=True)).filter(num_polls__gte=min_num_polls, image_dataset__in=datasets)
 
-        classes = { cls[0]: (cls[1], cls[2]) for cls in Class.objects.all().values_list('id', 'class_name', 'class_id')}
-        properties = { prop[0]: prop[1] for prop in Property.objects.all().values_list('id', 'property_name')}
-
         server = self.request.get_host()
 
         ret = {}
         ret["export_datetime"] = datetime.datetime.now()
         ret["export_server"] = server
         ret["images"] = []
-        ret["classes"] = [{"class_name" : cls[0], "class_id" : cls[1]} for cls in Class.objects.all().values_list('class_name', 'class_id')]
-        ret["properties"] = [p[0] for p in Property.objects.all().values_list('property_name')]
+        ret.update(export_labels())
 
-        for image in related_images:
-            img = {}
-            img["image_name"]    = image.get_filename()
-            img["image_uuid"]    = image.image_uuid
-            img["image_url"]     = server + image.get_image_url()
-            img["image_dataset"] = image.image_dataset.dataset_name
-            img["image_original_name"] = image.image_original_name
-            img["polls"] = []
-            num_class_ids = []
-            for poll in Poll.objects.filter(poll_image=image).prefetch_related('poll_class', 'poll_property'):
-                d = {}
-                cls = poll.poll_class.first()
-                if cls is None:
-                    # The class of this vote was deleted
-                    continue
-                d["class"] = cls.class_name
-                d["class_id"] = cls.class_id
-                num_class_ids.append(cls.class_id)
-                d["properties"] = [p.property_name for p in poll.poll_property.all()]
-                img["polls"].append(d)
-
-            class_id_counts = {ids:num_class_ids.count(ids)/len(num_class_ids) for ids in num_class_ids}
-            img["relative_class_voting"] = class_id_counts
-
-            ret["images"].append(img)
+        for image in related_images.select_related("image_dataset").prefetch_related(*EXPORT_PREFETCH):
+            ret["images"].append(export_image(image, server))
 
         response = JsonResponse(ret)
         response['Content-Disposition'] = 'attachment; filename=export.json'

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.0 - 2026-12-28
+
+### Added
+
+- API to list datasets, read images with votes, upload and delete images, see README.md.
+- API keys have separate rights to read, write and delete for each dataset. A key can also
+  read all datasets.
+
+### Changed
+
+- New API keys have no access until datasets are added. Existing keys can still download
+  all original images, but not use the API.
+- The download contains `image_external_id`.
+
 ## 0.2.0 - 2026-12-28
 
 This version closes several security issues. Create a backup of the data directory

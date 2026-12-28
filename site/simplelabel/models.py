@@ -1,4 +1,4 @@
-from django.db import models
+from django.db import IntegrityError, models, transaction
 from django.utils import timezone
 from django.utils.text import slugify
 from django.dispatch import receiver
@@ -98,6 +98,9 @@ class Image(models.Model):
     image_width     = models.PositiveIntegerField(blank=True)
     image_height    = models.PositiveIntegerField(blank=True)
     image_dataset   = models.ForeignKey("Dataset", on_delete=models.CASCADE)
+    # Only for images uploaded via the API: Repeating an upload does not create a copy
+    image_external_id = models.CharField(max_length=100, null=True, editable=False)
+    image_sha256    = models.CharField(max_length=64, blank=True, default="", editable=False)
 
     def __str__(self):
         if len(self.image_original_name):
@@ -126,17 +129,29 @@ class Image(models.Model):
          ))
 
     @classmethod
-    def store(cls, file, dataset):
+    def store(cls, file, dataset, **fields):
         """
         Store a file which was checked by check_image. Its extension fits to the
         content, as the one of the original name can be anything.
         """
         name = os.path.basename(file.name)
         file.name = os.path.splitext(name)[0] + file.checked_extension
-        return cls.objects.create(image=file, image_original_name=name, image_dataset=dataset)
+        image = cls(image=file, image_original_name=name, image_dataset=dataset, **fields)
+        try:
+            with transaction.atomic():
+                image.save(force_insert=True)
+        except IntegrityError:
+            # The file is written before the database
+            image.image.delete(save=False)
+            raise
+        return image
 
     class Meta:
         ordering = ("image",)
+        constraints = (
+            models.UniqueConstraint(fields=("image_dataset", "image_external_id"),
+                                    name="unique_external_id_per_dataset"),
+        )
 
 class Poll(models.Model):
     poll_date = models.DateTimeField(auto_now_add=True, blank=True)
@@ -178,6 +193,24 @@ class ApiKey(models.Model):
     api_key_expires     = models.DateTimeField(null=True, blank=True)
     api_key_created     = models.DateTimeField(auto_now_add=True)
     api_key_last_used   = models.DateTimeField(null=True, editable=False)
+    api_key_read_all    = models.BooleanField(
+            "Read all datasets", default=False,
+            help_text="Images and votes of all datasets, including inactive and future ones")
+    # Keys from before version 0.3.0: Original images of all datasets, but no API
+    api_key_legacy      = models.BooleanField("Only original images", default=False, editable=False)
+
+    def readable_datasets(self):
+        if self.api_key_read_all:
+            return Dataset.objects.all()
+        return Dataset.objects.filter(apikeyaccess__api_key=self, apikeyaccess__can_read=True)
+
+    def rights(self, dataset):
+        """
+        Subset of read, write and delete
+        """
+        access = self.apikeyaccess_set.filter(dataset=dataset).first()
+        rights = {r for r in ("read", "write", "delete") if access and getattr(access, f"can_{r}")}
+        return rights | {"read"} if self.api_key_read_all else rights
 
     @staticmethod
     def hash_key(key):
@@ -213,6 +246,24 @@ class ApiKey(models.Model):
 
     def __str__(self):
         return str(self.api_key_name)
+
+
+class ApiKeyAccess(models.Model):
+    api_key     = models.ForeignKey("ApiKey", on_delete=models.CASCADE)
+    dataset     = models.ForeignKey("Dataset", on_delete=models.CASCADE)
+    can_read    = models.BooleanField("Read images and votes", default=False)
+    can_write   = models.BooleanField("Upload images", default=False)
+    can_delete  = models.BooleanField("Delete images and their votes", default=False)
+
+    class Meta:
+        verbose_name = "access to a dataset"
+        verbose_name_plural = "access to datasets"
+        constraints = (
+            models.UniqueConstraint(fields=("api_key", "dataset"), name="one_access_per_key_and_dataset"),
+        )
+
+    def __str__(self):
+        return f"{self.api_key} -> {self.dataset}"
 
 
 class FailedLogin(models.Model):

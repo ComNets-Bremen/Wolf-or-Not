@@ -1,7 +1,7 @@
 from django.contrib import admin, messages
 from django.shortcuts import render
 
-from .models import Class, Property, Dataset, Image, Poll, ApiKey
+from .models import Class, Property, Dataset, Image, Poll, ApiKey, ApiKeyAccess
 from .sources import parse_ip, source_hash
 
 @admin.register(Class)
@@ -91,10 +91,17 @@ class PollAdmin(admin.ModelAdmin):
         return self._delete_related(request, queryset, "poll_session", "delete_same_session")
 
 
+class ApiKeyAccessInline(admin.TabularInline):
+    model = ApiKeyAccess
+    extra = 1
+
+
 @admin.register(ApiKey)
 class ApiKeyAdmin(admin.ModelAdmin):
-    list_display = ("api_key_name", "api_key_hint", "api_key_active", "api_key_expires", "api_key_last_used")
-    readonly_fields = ("api_key_hint", "api_key_created", "api_key_last_used")
+    list_display = ("api_key_name", "api_key_hint", "api_key_active", "api_key_read_all", "api_key_legacy",
+                    "api_key_expires", "api_key_last_used")
+    inlines = (ApiKeyAccessInline,)
+    readonly_fields = ("api_key_hint", "api_key_legacy", "api_key_created", "api_key_last_used")
 
     def save_model(self, request, obj, form, change):
         key = None if change else obj.set_new_key()

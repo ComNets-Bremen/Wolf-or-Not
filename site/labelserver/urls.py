@@ -24,6 +24,7 @@ from simplelabel import views as sl
 
 urlpatterns = [
     path('simplelabel/', include('simplelabel.urls')),
+    path('api/v1/', include('simplelabel.api_urls')),
     path('', sl.redirect_to_here),
     path('admin/', admin.site.urls),
     path('accounts/', include('django.contrib.auth.urls')),

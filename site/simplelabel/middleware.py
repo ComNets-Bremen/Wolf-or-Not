@@ -16,7 +16,8 @@ class UploadGuardMiddleware:
         return self.get_response(request)
 
     def process_view(self, request, view_func, view_args, view_kwargs):
-        if request.content_type != "multipart/form-data":
+        # The API does its own checks before it reads the body
+        if request.content_type != "multipart/form-data" or getattr(view_func, "csrf_exempt", False):
             return None
         if not request.user.is_authenticated:
             return HttpResponseForbidden("Please login first")
