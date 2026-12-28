@@ -128,31 +128,7 @@ read images and votes, upload images, or delete images together with their votes
 all datasets* also includes inactive and future ones. A key can be deactivated or expire.
 Keys from before version 0.3.0 can only download original images using the URL above.
 
-Images of an active dataset are shown to everybody right after the upload. To check them
-first, upload them to an inactive dataset and activate it later.
-
-| Request                                | Access | Result                                     |
-| -------------------------------------- | ------ | ------------------------------------------ |
-| `GET /api/v1/datasets`                 | any    | Datasets of the key and its rights         |
-| `GET /api/v1/images`                   | read   | Images with their votes, page by page      |
-| `GET /api/v1/images/<uuid>/original`   | read   | The unchanged file                         |
-| `POST /api/v1/datasets/<id>/images`    | write  | Upload one image                           |
-| `DELETE /api/v1/images/<uuid>`         | delete | Deletes the image, its file and its votes  |
-
-```
-curl -H "Authorization: Token $KEY" "https://<server-address>/api/v1/images?dataset=1&min_polls=3"
-curl -H "Authorization: Token $KEY" -F external_id=crop-1 -F image=@crop.jpg \
-    https://<server-address>/api/v1/datasets/1/images
-```
-
-- `GET /api/v1/images` accepts `dataset`, `min_polls`, `limit` (100, at most 500) and
-  `cursor`. Repeat the request with `cursor` set to `next_cursor` until this is `null`.
-- `external_id` is your own name of the image and unique within the dataset. Repeating an
-  upload is safe: The status is 201 for a new image, 200 if the same image exists and 409
-  if there is a different one with this id.
-- Images have to be JPEG or PNG and follow the same limits as on the upload page.
-- Errors have the form `{"error": "..."}`. Datasets which the key cannot read result in
-  404, a missing right for a readable dataset in 403.
+The requests, including examples for `curl`, are described in [API.md](API.md).
 
 Running on a real webserver
 ===========================

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.1 - 2026-12-28
+
+### Added
+
+- Description of the API with examples in API.md.
+
 ## 0.3.0 - 2026-12-28
 
 ### Added
